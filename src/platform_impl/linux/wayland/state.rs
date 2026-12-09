@@ -17,12 +17,14 @@ use sctk::registry::{ProvidesRegistryState, RegistryState};
 use sctk::seat::pointer::ThemedPointer;
 use sctk::seat::SeatState;
 use sctk::shell::xdg::window::{Window, WindowConfigure, WindowHandler};
+use sctk::reexports::csd_frame::WindowState as XdgWindowState;
 use sctk::shell::xdg::XdgShell;
 use sctk::shell::WaylandSurface;
 use sctk::shm::slot::SlotPool;
 use sctk::shm::{Shm, ShmHandler};
 use sctk::subcompositor::SubcompositorState;
 
+use crate::event::WindowEvent;
 use crate::platform_impl::wayland::event_loop::sink::EventSink;
 use crate::platform_impl::wayland::output::MonitorHandle;
 use crate::platform_impl::wayland::seat::{
@@ -282,15 +284,29 @@ impl WindowHandler for WinitState {
             self.window_compositor_updates.len() - 1
         };
 
+        // The compositor marks a window it isn't showing as suspended: minimized, on another
+        // workspace, or behind a lock screen. Report it as occlusion, as the other backends do.
+        let suspended = configure.state.contains(XdgWindowState::SUSPENDED);
+
         // Populate the configure to the window.
-        self.window_compositor_updates[pos].resized |= self
-            .windows
-            .get_mut()
-            .get_mut(&window_id)
-            .expect("got configure for dead window.")
-            .lock()
-            .unwrap()
-            .configure(configure, &self.shm, &self.subcompositor_state);
+        let (resized, was_suspended) = {
+            let mut window = self
+                .windows
+                .get_mut()
+                .get_mut(&window_id)
+                .expect("got configure for dead window.")
+                .lock()
+                .unwrap();
+            let was_suspended = window
+                .last_configure
+                .as_ref()
+                .is_some_and(|last| last.state.contains(XdgWindowState::SUSPENDED));
+            (window.configure(configure, &self.shm, &self.subcompositor_state), was_suspended)
+        };
+        self.window_compositor_updates[pos].resized |= resized;
+        if suspended != was_suspended {
+            self.events_sink.push_window_event(WindowEvent::Occluded(suspended), window_id);
+        }
 
         // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of the
         // users, since it can break a lot of things, thus it'll ask users to redraw instead.
